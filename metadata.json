@@ -1,0 +1,6 @@
+{
+  "name": "Qawam 3D",
+  "description": "3D Body Twin fitness planner, equipment-aware workout tracker, and BYO-API AI routine generator",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

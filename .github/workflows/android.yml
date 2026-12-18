@@ -1,0 +1,200 @@
+name: Android CI - Build & Test APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Test & Build Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Gradle project files in repository root
+        shell: bash
+        run: |
+          set -euo pipefail
+          required_files=(
+            "settings.gradle.kts"
+            "build.gradle.kts"
+            "app/build.gradle.kts"
+            "gradle/wrapper/gradle-wrapper.properties"
+            "gradle/libs.versions.toml"
+          )
+          for f in "${required_files[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing required Gradle project file: $f"
+              exit 1
+            fi
+          done
+          echo "All core Gradle files verified."
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Accept Android SDK licenses & ensure matching SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK root not found at $SDK_ROOT"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          # Locate sdkmanager automatically across common Android SDK layouts
+          SDKMANAGER=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          else
+            for candidate in \
+              "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+              "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager \
+              "$SDK_ROOT/tools/bin/sdkmanager"; do
+              if [ -x "$candidate" ]; then
+                SDKMANAGER="$candidate"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Could not locate sdkmanager under $SDK_ROOT"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          # Accept all Android SDK licenses automatically (avoid SIGPIPE fail under pipefail)
+          mkdir -p "$SDK_ROOT/licenses"
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          # Parse compileSdk (and optional minorApiLevel) from app/build.gradle.kts
+          COMPILE_SDK=$(sed -nE 's/.*compileSdk.*release\(([0-9]+)\).*/\1/p' app/build.gradle.kts | head -n1)
+          if [ -z "$COMPILE_SDK" ]; then
+            COMPILE_SDK=$(sed -nE 's/.*compileSdk[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n1)
+          fi
+          COMPILE_SDK="${COMPILE_SDK:-37}"
+
+          MINOR_API=$(sed -nE 's/.*minorApiLevel[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n1)
+          echo "Detected compileSdk=$COMPILE_SDK minorApiLevel=${MINOR_API:-none}"
+
+          # Determine exact platform and build-tools package names
+          if [ -n "$MINOR_API" ]; then
+            PLATFORM_PKG="platforms;android-${COMPILE_SDK}.${MINOR_API}"
+            PLATFORM_ALT="platforms;android-${COMPILE_SDK}"
+          else
+            PLATFORM_PKG="platforms;android-${COMPILE_SDK}"
+            PLATFORM_ALT="platforms;android-${COMPILE_SDK}.0"
+          fi
+          BUILD_TOOLS_PKG="build-tools;${COMPILE_SDK}.0.0"
+
+          AVAILABLE_PKGS="$("$SDKMANAGER" --sdk_root="$SDK_ROOT" --list 2>/dev/null || true)"
+          if ! echo "$AVAILABLE_PKGS" | grep -qF "$PLATFORM_PKG"; then
+            if echo "$AVAILABLE_PKGS" | grep -qF "$PLATFORM_ALT"; then
+              PLATFORM_PKG="$PLATFORM_ALT"
+            fi
+          fi
+          if ! echo "$AVAILABLE_PKGS" | grep -qF "$BUILD_TOOLS_PKG"; then
+            ALT_BT=$(echo "$AVAILABLE_PKGS" | grep -oE "build-tools;${COMPILE_SDK}\.[0-9]+\.[0-9]+" | sort -V | tail -n1 || true)
+            if [ -n "$ALT_BT" ]; then
+              BUILD_TOOLS_PKG="$ALT_BT"
+            fi
+          fi
+
+          echo "Ensuring SDK packages: platform-tools, $PLATFORM_PKG, $BUILD_TOOLS_PKG"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "$PLATFORM_PKG" "$BUILD_TOOLS_PKG"
+
+      - name: Ensure Gradle Wrapper & executable permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_VERSION=$(sed -nE 's/.*gradle-([0-9]+\.[0-9]+(\.[0-9]+)?)-.*/\1/p' gradle/wrapper/gradle-wrapper.properties | head -n1)
+          GRADLE_VERSION="${GRADLE_VERSION:-9.3.1}"
+          echo "Required Gradle wrapper version: $GRADLE_VERSION"
+
+          if [ ! -f "gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Gradle wrapper missing; generating wrapper for Gradle $GRADLE_VERSION..."
+            TMP_GRADLE_DIR="$(mktemp -d)"
+            curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o "$TMP_GRADLE_DIR/gradle.zip"
+            unzip -q "$TMP_GRADLE_DIR/gradle.zip" -d "$TMP_GRADLE_DIR"
+            "$TMP_GRADLE_DIR/gradle-${GRADLE_VERSION}/bin/gradle" wrapper --gradle-version "$GRADLE_VERSION" --distribution-type bin
+            rm -rf "$TMP_GRADLE_DIR"
+          fi
+
+          chmod +x gradlew
+
+      - name: Configure Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Verify Gradle Wrapper version
+        run: ./gradlew --version
+
+      - name: Generate debug.keystore if absent
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "debug.keystore" ]; then
+            echo "debug.keystore not found; generating with build.gradle.kts debugConfig credentials..."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          else
+            echo "Using existing debug.keystore."
+          fi
+
+      - name: Prepare .env from .env.example for Secrets Gradle Plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+            cp .env.example .env
+            echo "Copied .env.example to .env for CI build."
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qawam3d-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
